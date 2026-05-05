@@ -153,12 +153,16 @@ def validate():
             check=False,
             capture=True,
         )
-        # nginx -t writes to stderr even on success ("syntax is ok")
-        ok = r.returncode == 0
+        # nginx -t writes to stderr even on success ("syntax is ok").
+        # "host not found in upstream" is a DNS error, not a syntax error —
+        # the upstream name only resolves inside the running Docker network.
+        stderr = r.stderr.strip()
+        dns_only = r.returncode != 0 and "host not found in upstream" in stderr
+        ok = r.returncode == 0 or dns_only
         if ok:
             print("✅ [5/5] nginx.conf is syntactically valid")
         else:
-            print(f"❌ [5/5] nginx.conf has syntax errors:\n{r.stderr.strip()}")
+            print(f"❌ [5/5] nginx.conf has syntax errors:\n{stderr}")
             all_passed = False
 
     if not all_passed:
