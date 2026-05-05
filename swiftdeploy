@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+
+import yaml
+import sys
+import os
+import subprocess
+import socket
+import time
+import json
+import urllib.request
+import urllib.error
+
+MANIFEST = "manifest.yaml"
+
+
+# ─────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────
+
+def load_manifest():
+    if not os.path.exists(MANIFEST):
+        print("❌ manifest.yaml not found")
+        sys.exit(1)
+    with open(MANIFEST) as f:
+        try:
+            data = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            print(f"❌ manifest.yaml is invalid YAML: {e}")
+            sys.exit(1)
+    if not data:
+        print("❌ manifest.yaml is empty")
+        sys.exit(1)
+    return data
+
+
+def render_template(template_path, output_path, values):
+    with open(template_path) as f:
+        content = f.read()
+    for k, v in values.items():
+        content = content.replace(f"{{{{{k}}}}}", str(v))
+    with open(output_path, "w") as f:
+        f.write(content)
+
+
+def build_values(data):
+    return {
+        "IMAGE":       data["services"]["image"],
+        "MODE":        data["services"].get("mode", "stable"),
+        "VERSION":     data["services"].get("version", "v1"),
+        "PORT":        data["services"]["port"],
+        "NGINX_IMAGE": data["nginx"]["image"],
+        "NGINX_PORT":  data["nginx"]["port"],
+        "NETWORK":     data["network"]["name"],
+        "DRIVER":      data["network"]["driver_type"],
+        "TIMEOUT":     data["nginx"].get("proxy_timeout", 10),
+    }
+
+
+def run(cmd, check=True, capture=False):
+    """Run a shell command, optionally capturing output."""
+    kwargs = {"check": check}
+    if capture:
+        kwargs["capture_output"] = True
+        kwargs["text"] = True
+    return subprocess.run(cmd, **kwargs)
+
+
+# ─────────────────────────────────────────────
+# init
+# ─────────────────────────────────────────────
+
+def init():
+    data = load_manifest()
+    values = build_values(data)
+    render_template("templates/docker-compose.tpl.yml", "docker-compose.yml", values)
+    render_template("templates/nginx.tpl.conf",         "nginx.conf",         values)
+    print("✅ Generated nginx.conf and docker-compose.yml from manifest")
+
+
+# ─────────────────────────────────────────────
+# validate
+# ─────────────────────────────────────────────
+
+def validate():
+    all_passed = True
+
+    # 1. manifest.yaml exists and is valid YAML
+    if not os.path.exists(MANIFEST):
+        print("❌ [1/5] manifest.yaml does not exist")
+        sys.exit(1)
+    try:
+        with open(MANIFEST) as f:
+            data = yaml.safe_load(f)
+        if not data:
+            raise ValueError("empty")
+        print("✅ [1/5] manifest.yaml exists and is valid YAML")
+    except Exception as e:
+        print(f"❌ [1/5] manifest.yaml is invalid: {e}")
+        sys.exit(1)
+
+    # 2. All required fields present and non-empty
+    required = {
+        "services.image": lambda d: d.get("services", {}).get("image"),
+        "services.port":  lambda d: d.get("services", {}).get("port"),
+        "nginx.image":    lambda d: d.get("nginx", {}).get("image"),
+        "nginx.port":     lambda d: d.get("nginx", {}).get("port"),
+        "network.name":   lambda d: d.get("network", {}).get("name"),
+        "network.driver_type": lambda d: d.get("network", {}).get("driver_type"),
+    }
+    missing = [k for k, fn in required.items() if not fn(data)]
+    if missing:
+        print(f"❌ [2/5] Missing or empty required fields: {', '.join(missing)}")
+        all_passed = False
+    else:
+        print("✅ [2/5] All required fields are present and non-empty")
+
+    # 3. Docker image exists locally
+    image = data.get("services", {}).get("image", "")
+    result = run(["docker", "images", "-q", image], check=False, capture=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        print(f"❌ [3/5] Docker image '{image}' not found locally (run: docker build -t {image} .)")
+        all_passed = False
+    else:
+        print(f"✅ [3/5] Docker image '{image}' exists locally")
+
+    # 4. Nginx port not already bound
+    nginx_port = int(data.get("nginx", {}).get("port", 8080))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(1)
+    port_in_use = sock.connect_ex(("127.0.0.1", nginx_port)) == 0
+    sock.close()
+    if port_in_use:
+        print(f"❌ [4/5] Port {nginx_port} is already bound on this host")
+        all_passed = False
+    else:
+        print(f"✅ [4/5] Nginx port {nginx_port} is free")
+
+    # 5. nginx.conf is syntactically valid
+    # Always use Docker so we never touch the host nginx (which may have SSL
+    # certs, a different config, or run as root — all causing false failures).
+    if not os.path.exists("nginx.conf"):
+        print("❌ [5/5] nginx.conf does not exist (run: ./swiftdeploy init first)")
+        all_passed = False
+    else:
+        nginx_conf_abs = os.path.abspath("nginx.conf")
+        r = run(
+            [
+                "docker", "run", "--rm",
+                "-v", f"{nginx_conf_abs}:/etc/nginx/nginx.conf:ro",
+                "nginx:latest",
+                "nginx", "-t", "-c", "/etc/nginx/nginx.conf",
+            ],
+            check=False,
+            capture=True,
+        )
+        # nginx -t writes to stderr even on success ("syntax is ok")
+        ok = r.returncode == 0
+        if ok:
+            print("✅ [5/5] nginx.conf is syntactically valid")
+        else:
+            print(f"❌ [5/5] nginx.conf has syntax errors:\n{r.stderr.strip()}")
+            all_passed = False
+
+    if not all_passed:
+        print("\n❌ Validation FAILED — fix the issues above before deploying")
+        sys.exit(1)
+    else:
+        print("\n✅ All pre-flight checks passed — ready to deploy")
+
+
+# ─────────────────────────────────────────────
+# deploy
+# ─────────────────────────────────────────────
+
+def wait_for_health(port, timeout=60):
+    url = f"http://localhost:{port}/healthz"
+    deadline = time.time() + timeout
+    print(f"⏳ Waiting up to {timeout}s for health check at {url} ...")
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                if resp.status == 200:
+                    body = json.loads(resp.read())
+                    print(f"✅ Service healthy — uptime {body.get('uptime', '?')}s")
+                    return True
+        except Exception:
+            pass
+        time.sleep(3)
+    return False
+
+
+def deploy():
+    init()
+    data = load_manifest()
+    nginx_port = data["nginx"]["port"]
+
+    print("🚀 Bringing up the stack...")
+    run(["docker", "compose", "up", "-d", "--build"])
+
+    if wait_for_health(nginx_port):
+        print("✅ Stack is up and healthy")
+    else:
+        print("❌ Health check timed out after 60s")
+        sys.exit(1)
+
+
+# ─────────────────────────────────────────────
+# promote
+# ─────────────────────────────────────────────
+
+def promote():
+    if len(sys.argv) < 3 or sys.argv[2] not in ("canary", "stable"):
+        print("Usage: ./swiftdeploy promote [canary|stable]")
+        sys.exit(1)
+
+    new_mode = sys.argv[2]
+
+    # 1. Update manifest.yaml in-place
+    with open(MANIFEST) as f:
+        raw = f.read()
+    data = yaml.safe_load(raw)
+    old_mode = data["services"].get("mode", "stable")
+    data["services"]["mode"] = new_mode
+    with open(MANIFEST, "w") as f:
+        yaml.dump(data, f, default_flow_style=False)
+    print(f"✅ manifest.yaml updated: mode {old_mode} → {new_mode}")
+
+    # 2. Regenerate docker-compose.yml with new MODE env var
+    values = build_values(data)
+    render_template("templates/docker-compose.tpl.yml", "docker-compose.yml", values)
+    print("✅ docker-compose.yml regenerated")
+
+    # 3. Restart only the app service (rolling restart)
+    print(f"🔄 Restarting app container in {new_mode} mode...")
+    run(["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "app"])
+
+    # 4. Confirm new mode via /healthz
+    nginx_port = data["nginx"]["port"]
+    if wait_for_health(nginx_port, timeout=30):
+        # Also hit / to confirm mode in response
+        try:
+            with urllib.request.urlopen(
+                f"http://localhost:{nginx_port}/", timeout=5
+            ) as resp:
+                body = json.loads(resp.read())
+                confirmed_mode = body.get("mode", "unknown")
+                print(f"✅ Service confirmed mode: {confirmed_mode}")
+                if confirmed_mode != new_mode:
+                    print(f"⚠️  Expected '{new_mode}', got '{confirmed_mode}'")
+        except Exception as e:
+            print(f"⚠️  Could not confirm mode from /: {e}")
+    else:
+        print("❌ Service did not become healthy after promote")
+        sys.exit(1)
+
+
+# ─────────────────────────────────────────────
+# teardown
+# ─────────────────────────────────────────────
+
+def teardown():
+    clean = "--clean" in sys.argv
+
+    print("🛑 Tearing down stack...")
+    run(["docker", "compose", "down", "-v", "--remove-orphans"], check=False)
+    print("✅ Containers, networks, and volumes removed")
+
+    if clean:
+        for f in ["docker-compose.yml", "nginx.conf"]:
+            if os.path.exists(f):
+                os.remove(f)
+                print(f"🗑  Deleted {f}")
+        print("✅ Generated configs deleted (--clean)")
+
+
+# ─────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────
+
+USAGE = """\
+SwiftDeploy — declarative container stack manager
+
+Usage:
+  ./swiftdeploy init              Generate nginx.conf + docker-compose.yml from manifest
+  ./swiftdeploy validate          Run 5 pre-flight checks
+  ./swiftdeploy deploy            Init → bring up stack → wait for health
+  ./swiftdeploy promote <mode>    Switch mode (canary|stable) with rolling restart
+  ./swiftdeploy teardown          Remove all containers/networks/volumes
+  ./swiftdeploy teardown --clean  Also delete generated config files
+"""
+
+def main():
+    if len(sys.argv) < 2:
+        print(USAGE)
+        sys.exit(1)
+
+    cmd = sys.argv[1]
+    dispatch = {
+        "init":     init,
+        "validate": validate,
+        "deploy":   deploy,
+        "promote":  promote,
+        "teardown": teardown,
+    }
+
+    if cmd not in dispatch:
+        print(f"❌ Unknown command: {cmd}\n")
+        print(USAGE)
+        sys.exit(1)
+
+    dispatch[cmd]()
+
+
+if __name__ == "__main__":
+    main()
+

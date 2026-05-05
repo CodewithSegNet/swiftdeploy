@@ -1,0 +1,58 @@
+version: "3.9"
+
+services:
+  app:
+    image: swiftdeploy-app:latest
+    environment:
+      - MODE=stable
+      - APP_VERSION=v1
+      - APP_PORT=3000
+    networks:
+      - swiftdeploy-net
+    restart: unless-stopped
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: false
+    volumes:
+      - app-logs:/app/logs
+    # NOTE: no 'ports:' block — service is never exposed directly; all traffic via nginx
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  nginx:
+    image: nginx:latest
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - nginx-logs:/var/log/nginx
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - swiftdeploy-net
+    restart: unless-stopped
+    user: "101:101"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - CHOWN
+      - SETUID
+      - SETGID
+
+networks:
+  swiftdeploy-net:
+    driver: bridge
+
+volumes:
+  app-logs:
+  nginx-logs:
+

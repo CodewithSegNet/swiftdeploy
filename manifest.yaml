@@ -1,0 +1,14 @@
+services:
+  image: swiftdeploy-app:latest 
+  port: 3000
+  mode: stable
+  version: v1
+
+nginx:
+  image: nginx:latest
+  port: 8080
+  proxy_timeout: 10
+
+network:
+  name: swiftdeploy-net
+  driver_type: bridge
